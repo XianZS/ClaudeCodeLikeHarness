@@ -166,6 +166,39 @@ TOOL_HANDLERS = {
     "glob": run_glob,
 }
 
+# ═══════════════════════════════════════════════════════════
+#  NEW in s04: Hook System (s03 permission logic now via hooks)
+# ═══════════════════════════════════════════════════════════
+
+HOOKS = {
+    # 用户输入
+    "UserPromptSubmit": [],
+    # 工具使用前
+    "PreToolUse": [],
+    # 工具使用后
+    "PostToolUse": [],
+    # 退出
+    "Stop": [],
+}
+
+
+def register_hook(event: str, callback):
+    # 注册循环外挂钩
+    if event not in HOOKS:
+        raise ValueError(f"钩子函数注册失败-{event}")
+    else:
+        HOOKS[event].append(callback)
+
+
+def trigger_hooks(event: str, *args):
+    # event 为四种情况
+    for callback in HOOKS[event]:
+        # 循环遍历当前情况的挂钩函数
+        result = callback(*args)
+        if not result:
+            return result
+    return None
+
 
 # ═══════════════════════════════════════════════════════════
 #  NEW in s03: Three-Gate Permission Pipeline
@@ -228,21 +261,99 @@ def ask_user(tool_name: str, args: dict, reason: str) -> str:
 
 
 # --- 校验管道：链接三道门
-def check_permission(block) -> bool:
+# def check_permission(block) -> bool:
+#     # 进入第一道门控
+#     if block.name == "bash":
+#         reason = check_deny_list(block.input.get("command", ""))
+#         if reason:
+#             print(f"\n\033[31m 🙅🏻‍♀️ {reason}\033[0m")
+#             return False
+#     # 进入第二道门控
+#     reason = check_rules(block.name, block.input)
+#     # 进入第三道门控
+#     if reason:
+#         decision = ask_user(block.name, block.input, reason)
+#         if decision == "deny":
+#             return False
+#     return True
+
+
+# --- 设置权限校验钩子
+def permission_hook(block) -> bool:
     # 进入第一道门控
     if block.name == "bash":
         reason = check_deny_list(block.input.get("command", ""))
         if reason:
             print(f"\n\033[31m 🙅🏻‍♀️ {reason}\033[0m")
-            return False
+            return "Permission denied by deny list."
     # 进入第二道门控
     reason = check_rules(block.name, block.input)
     # 进入第三道门控
     if reason:
         decision = ask_user(block.name, block.input, reason)
         if decision == "deny":
-            return False
-    return True
+            return "Permission denied by user."
+    else:
+        return "Permission denied by user."
+    return None
+
+
+# --- 设置日志钩子
+def log_hook(block):
+    """
+    --- PerToolUse: log every tool call.
+    """
+    from pathlib import Path
+
+    args_preview = str(list(block.input.values())[:2])[:60]
+    logs = f"\033[90m[Hook] {block.name}({args_preview})\033[0m"
+    print(logs)
+    log_file = Path("/Users/byqh/Desktop/code/py_items/ClaudeCodeLikeHarness/src/logs")
+    log_file.mkdir(exist_ok=True, parents=True)
+    with open(log_file / "logs.txt", mode="a", encoding="utf-8") as file:
+        file.write(logs)
+    return None
+
+
+def large_output_hook(block, output):
+    """
+    PostToolUse: warn on large output.
+    """
+    if len(str(output)) > 100000:
+        print(
+            f"\033[33m[HOOK] ⚠ Large output from {block.name}: {len(str(output))} chars\033[0m"
+        )
+    return None
+
+
+def context_inject_hook(query: str):
+    """
+    UserPromptSubmit hook: log user input before it reaches the LLM.
+    """
+    print(f"\033[90m[HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
+    return None
+
+
+def summary_hook(messages: list):
+    """
+    Stop hook: print summary when loop is about to exit.
+    """
+    tool_count = sum(
+        1
+        for m in messages
+        for b in (m.get("content") if isinstance(m.get("content"), list) else [])
+        if isinstance(b, dict) and b.get("type") == "tool_result"
+    )
+    print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
+    return None
+
+
+# 注册挂钩函数
+register_hook("UserPromptSubmit", context_inject_hook)
+register_hook("PreToolUse", permission_hook)
+register_hook("PreToolUse", log_hook)
+register_hook("PostToolUse", large_output_hook)
+register_hook("Stop", summary_hook)
 
 
 def agent_loop(messages: list):
@@ -256,25 +367,33 @@ def agent_loop(messages: list):
         )
         messages.append({"role": "assistant", "content": response.content})
         if response.stop_reason != "tool_use":
+            # 调用“程序退出时挂钩”函数
+            force = trigger_hooks("Stop", messages)
+            if force:
+                messages.append({"role": "user", "content": force})
+                continue
             return
         results = []
         for block in response.content:
             if block.type != "tool_use":
                 continue
-            print(f"\033[33m$ {block.name}\033[0m")
-            if not check_permission(block):
-                # 如果权限校验未通过，则直接添加到results之中，不执行任何代码。
+            blocked = trigger_hooks(
+                "PreToolUse", block
+            )  # 在工具调用前，将当前block传入“工具调用前钩子”函数
+            if blocked:
                 results.append(
                     {
                         "type": "tool_result",
                         "tool_use_id": block.id,
-                        "content": "Permission denied",
+                        "content": str(blocked),
                     }
                 )
                 continue
             handler = TOOL_HANDLERS.get(block.name)
             output = handler(**block.input) if handler else f"Unknown: {block.name}"
-            print(output[:200])
+            trigger_hooks(
+                "PostToolUse", block, output
+            )  # 在工具调用后，将当前block传入“工具调用后钩子”函数
             results.append(
                 {
                     "type": "tool_result",
