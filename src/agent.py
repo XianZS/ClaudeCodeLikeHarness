@@ -304,6 +304,7 @@ def log_hook(block):
     --- PerToolUse: log every tool call.
     """
     from pathlib import Path
+    from datetime import datetime
 
     args_preview = str(list(block.input.values())[:2])[:60]
     logs = f"\033[90m[Hook] {block.name}({args_preview})\033[0m"
@@ -311,7 +312,7 @@ def log_hook(block):
     log_file = Path("/Users/byqh/Desktop/code/py_items/ClaudeCodeLikeHarness/src/logs")
     log_file.mkdir(exist_ok=True, parents=True)
     with open(log_file / "logs.txt", mode="a", encoding="utf-8") as file:
-        file.write(logs)
+        file.write(f"[{str(datetime.now().date())}]\n" + logs + "\n")
     return None
 
 
