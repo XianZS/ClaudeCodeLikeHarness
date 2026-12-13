@@ -167,6 +167,84 @@ TOOL_HANDLERS = {
 }
 
 
+# ═══════════════════════════════════════════════════════════
+#  NEW in s03: Three-Gate Permission Pipeline
+# ═══════════════════════════════════════════════════════════
+
+# --- 第一道门：硬拒绝门控
+DENY_LIST = [
+    "rm -rf /",
+    "sudo",
+    "shutdown",
+    "reboot",
+    "mkfs",
+    "dd if=",
+    "> /dev/sda",
+]
+
+
+def check_deny_list(command: str) -> str | None:
+    """
+    只要包含违规命令，那么就自动拒绝。
+    """
+    for pattern in DENY_LIST:
+        if pattern in command:
+            return f"Blocked: '{pattern}' is on the deny list"
+    return None
+
+
+# --- 第二道门：规则匹配，是否越过工作区等。
+PERMISSION_RULES = [
+    {
+        "tools": ["write_file", "edit_file"],
+        "check": lambda args: not (WORKDIR / args.get("path", ""))
+        .resolve()
+        .is_relative_to(WORKDIR),
+        "message": "writing outside workspace",
+    },
+    {
+        "tools": ["bash"],
+        "check": lambda args: any(
+            kw in args.get("command", "") for kw in ["rm", "> /etc/", "chmod 77"]
+        ),
+        "message": "potentially destructive command",
+    },
+]
+
+
+def check_rules(tool_name: str, args: dict) -> str | None:
+    for rule in PERMISSION_RULES:
+        if tool_name in rule["tools"] and rule["check"](args):
+            return rule["message"]
+    return None
+
+
+# --- 第三道门：用户交互门控
+def ask_user(tool_name: str, args: dict, reason: str) -> str:
+    print(f"\n\033[33m ⚠️ {reason}\033[0m")
+    print(f"    Tool: {tool_name}({args})")
+    choice = input("  Allow? [y/n]").strip().lower()
+    return "allow" if choice.startswith("y") else "deny"
+
+
+# --- 校验管道：链接三道门
+def check_permission(block) -> bool:
+    # 进入第一道门控
+    if block.name == "bash":
+        reason = check_deny_list(block.input.get("command", ""))
+        if reason:
+            print(f"\n\033[31m 🙅🏻‍♀️ {reason}\033[0m")
+            return False
+    # 进入第二道门控
+    reason = check_rules(block.name, block.input)
+    # 进入第三道门控
+    if reason:
+        decision = ask_user(block.name, block.input, reason)
+        if decision == "deny":
+            return False
+    return True
+
+
 def agent_loop(messages: list):
     while True:
         response = client.messages.create(
@@ -181,18 +259,29 @@ def agent_loop(messages: list):
             return
         results = []
         for block in response.content:
-            if block.type == "tool_use":
-                print(f"\033[33m$ {block.name}\033[0m")
-                handler = TOOL_HANDLERS.get(block.name)
-                output = handler(**block.input) if handler else f"Unknown: {block.name}"
-                print(output[:200])
+            if block.type != "tool_use":
+                continue
+            print(f"\033[33m$ {block.name}\033[0m")
+            if not check_permission(block):
+                # 如果权限校验未通过，则直接添加到results之中，不执行任何代码。
                 results.append(
                     {
                         "type": "tool_result",
                         "tool_use_id": block.id,
-                        "content": output,
+                        "content": "Permission denied",
                     }
                 )
+                continue
+            handler = TOOL_HANDLERS.get(block.name)
+            output = handler(**block.input) if handler else f"Unknown: {block.name}"
+            print(output[:200])
+            results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": output,
+                }
+            )
         messages.append({"role": "user", "content": results})
 
 
